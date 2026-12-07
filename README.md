@@ -6,7 +6,7 @@ cage-use launches a task-specific application, captures its display, records vid
 
 ## Status
 
-Version 0.4.0 adds a realtime browser viewer for service-owned apps, with locally served noVNC, private access links, Tailscale binding, and optional HTTPS. The complete Nix package includes the viewer and updated Codex skill. Nix checks cover session behavior, MCP, HTTP/WebSocket boundaries, HTTPS, and packaging. Live Firefox checks on Zeus verified browser input, form submission, reconnect, and reload over Tailscale.
+Version 0.4.1 fixes dropped clicks by keeping one pointer for each session, and waits for the display to settle before returning an action's screenshot. Version 0.4.0 added a realtime browser viewer for service-owned apps, with locally served noVNC, private access links, Tailscale binding, and optional HTTPS. The complete Nix package includes the viewer and updated Codex skill. Nix checks cover session behavior, MCP, HTTP/WebSocket boundaries, HTTPS, and packaging. Live Firefox checks on Zeus verified browser input, form submission, reconnect, and reload over Tailscale.
 
 ## Layout
 
@@ -25,10 +25,10 @@ Session ownership, screen capture, and input behavior live in `cage_use.session`
 
 On Linux, build with `nix build .#cage-use` and run checks with `nix flake check`. The default package and the `cage-use`, `cage-mcp`, `cage-web`, `cage-session`, and `cage-session-app` package outputs are aliases of the same complete derivation.
 
-Install the immutable v0.4.0 release into a Nix profile with:
+Install the immutable v0.4.1 release into a Nix profile with:
 
 ```console
-nix profile install github:xavierchanth/cage-use/v0.4.0#cage-use
+nix profile install github:xavierchanth/cage-use/v0.4.1#cage-use
 ```
 
 The result contains:

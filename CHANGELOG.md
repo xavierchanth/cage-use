@@ -2,7 +2,7 @@
 
 All notable changes to cage-use are documented here.
 
-## Unreleased
+## 0.4.1 - 2026-12-07
 
 - Fix dropped clicks: send pointer input over one persistent RFB connection per
   session instead of a `vncdo` connection per action. Each connection created

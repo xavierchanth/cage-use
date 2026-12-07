@@ -2,6 +2,18 @@
 
 All notable changes to cage-use are documented here.
 
+## Unreleased
+
+- Fix dropped clicks: send pointer input over one persistent RFB connection per
+  session instead of a `vncdo` connection per action. Each connection created
+  and removed WayVNC's virtual pointer, so apps such as Firefox lost clicks sent
+  before they rebound it, and hover state reset after every action.
+- Hold clicks for 50 ms after a 30 ms pause following the move.
+- Wait for the display to settle before returning an action's screenshot, and
+  report the wait as `settle` metadata.
+- Remove the VNCDoTool runtime dependency.
+- Add `tests/live/pointer_probe.py`, a manual Firefox pointer reliability probe.
+
 ## 0.4.0 - 2026-10-10
 
 - Add `cage-web` to view and control service-owned apps in a browser, including

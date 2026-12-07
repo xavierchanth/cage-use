@@ -15,11 +15,11 @@ Version 0.4.0 adds a realtime browser viewer for service-owned apps, with locall
 - `scripts/`: Cage shell launchers that form the runtime process boundary.
 - `skills/cage-use/`: companion Codex skill included in the Nix package.
 - `nix/`: the canonical complete-package derivation and its compatibility import.
-- `tests/`: lifecycle, MCP protocol, and browser delivery tests.
+- `tests/`: lifecycle, MCP protocol, and browser delivery tests; `tests/live/` holds manual checks that need a real Wayland session.
 - `docs/mcp.md`: current tool contract and implementation limits.
 - `docs/browser.md`: browser controls and remote access setup.
 
-Session ownership, screen capture, and input behavior live in `cage_use.session`. MCP tool schemas and response encoding live in `cage_use.mcp`.
+Session ownership, screen capture, and input behavior live in `cage_use.session`; pointer input uses a persistent RFB connection from `cage_use.rfb`. MCP tool schemas and response encoding live in `cage_use.mcp`.
 
 ## Nix
 

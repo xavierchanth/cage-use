@@ -19,11 +19,30 @@ import uuid
 from PIL import Image
 
 from .recording import Recording
+from .rfb import PointerConnection
 
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 Button = Literal["left", "right", "middle", "l", "r", "m"]
 Direction = Literal["up", "down", "left", "right", "u", "d", "l", "r"]
+
+# Pointer timing, in seconds. One persistent connection is what makes input
+# reliable (see rfb.py); these pauses are a margin for apps that hit-test
+# a press before handling the motion that preceded it.
+MOVE_PAUSE = 0.03
+CLICK_HOLD = 0.05
+CLICK_INTERVAL = 0.08
+DRAG_STEP_PAUSE = 0.02
+# RFB button-mask bits: 1 left, 2 middle, 4 right, 8/16/32/64 wheel.
+BUTTON_MASKS = {"left": 1, "l": 1, "middle": 2, "m": 2, "right": 4, "r": 4}
+WHEEL_MASKS = {"up": 8, "u": 8, "down": 16, "d": 16, "left": 32, "l": 32, "right": 64, "r": 64}
+
+# An action's screenshot waits for the display to stop changing: an initial
+# delay for the app to react, then captures until two consecutive ones match.
+SETTLE_DELAY = 0.1
+SETTLE_INTERVAL = 0.05
+SETTLE_TIMEOUT = 1.0
+SETTLE_MAX_CAPTURES = 20
 
 
 @dataclass
@@ -36,6 +55,7 @@ class Session:
     directory: tempfile.TemporaryDirectory
     frame_size: tuple[int, int] | None = None
     recording: Recording | None = None
+    pointer: PointerConnection | None = None
 
     @property
     def unit(self) -> str:
@@ -105,7 +125,12 @@ class CageDesktop:
                         startup = log.read(65536).decode(errors="replace")
                     match = re.search(r"^Cage display: ([A-Za-z0-9_.-]+)$", startup, re.MULTILINE)
                     if match:
-                        session = Session(app, command, port, match[1], process, directory)
+                        # WayVNC is listening once the display is reported.
+                        # Connect now so the app starts with a pointer that
+                        # stays for the whole session.
+                        pointer = self.connect_pointer(port)
+                        session = Session(app, command, port, match[1], process, directory,
+                                          pointer=pointer)
                         self.sessions[app] = session
                         return session.summary()
                     time.sleep(0.05)
@@ -143,6 +168,8 @@ class CageDesktop:
                 if session.recording:
                     recording = session.recording.stop()
             finally:
+                if session.pointer:
+                    session.pointer.close()
                 self.stop_process(app, session.process)
                 session.directory.cleanup()
                 del self.sessions[app]
@@ -218,8 +245,20 @@ class CageDesktop:
         if not (0 <= x < width and 0 <= y < height):
             raise ValueError(f"Coordinates are outside the last screenshot ({width}x{height}).")
 
-    def vnc(self, session: Session, commands: list[str]):
-        self.run(["vncdo", "-s", f"127.0.0.1::{session.port}", *commands])
+    @staticmethod
+    def connect_pointer(port: int) -> PointerConnection:
+        return PointerConnection.connect(port)
+
+    @staticmethod
+    def sleep(seconds: float):
+        time.sleep(seconds)
+
+    def pointer(self, session: Session) -> PointerConnection:
+        # Never reconnect: a new connection is a new pointer device, which
+        # is exactly what drops input. WayVNC only goes away with the session.
+        if session.pointer is None:
+            raise RuntimeError("This app has no pointer connection; relaunch it.")
+        return session.pointer
 
     def vnc_endpoint(self, app: str) -> dict:
         """Resolve only a live owned app for the local streaming gateway."""
@@ -239,7 +278,27 @@ class CageDesktop:
             raise ValueError("Unknown input operation.")
         with self.lock:
             getattr(self, operation)(app, *args)
-            return self.capture(app)
+            return self.settled_capture(app)
+
+    def settled_capture(self, app: str) -> tuple[dict, bytes]:
+        """Capture once the display stops changing, within a bounded wait."""
+        with self.lock:
+            started = time.monotonic()
+            self.sleep(SETTLE_DELAY)
+            metadata, png = self.capture(app)
+            stable = False
+            for _ in range(SETTLE_MAX_CAPTURES):
+                if time.monotonic() - started >= SETTLE_TIMEOUT:
+                    break
+                self.sleep(SETTLE_INTERVAL)
+                previous = png
+                metadata, png = self.capture(app)
+                if png == previous:
+                    stable = True
+                    break
+            metadata["settle"] = {"stable": stable,
+                                  "waitedMs": round((time.monotonic() - started) * 1000)}
+            return metadata, png
 
     def click(self, app: str, x: int | None, y: int | None, mouse_button: Button,
               click_count: int, element_index: int | None):
@@ -248,30 +307,35 @@ class CageDesktop:
                 raise ValueError("Accessibility element_index is unsupported; use screenshot coordinates.")
             session = self.get(app)
             self.point(session, x, y)
-            button = {"left": 1, "l": 1, "middle": 2, "m": 2, "right": 3, "r": 3}[mouse_button]
-            commands = ["move", str(x), str(y)]
+            mask = BUTTON_MASKS[mouse_button]
+            pointer = self.pointer(session)
+            pointer.pointer(x, y, 0)
+            self.sleep(MOVE_PAUSE)
             for index in range(click_count):
                 if index:
-                    commands += ["pause", "0.08"]
-                commands += ["click", str(button)]
-            self.vnc(session, commands)
+                    self.sleep(CLICK_INTERVAL)
+                pointer.pointer(x, y, mask)
+                self.sleep(CLICK_HOLD)
+                pointer.pointer(x, y, 0)
 
     def drag(self, app: str, from_x: int, from_y: int, to_x: int, to_y: int):
         with self.lock:
             session = self.get(app)
             self.point(session, from_x, from_y)
             self.point(session, to_x, to_y)
-            # vncdo's drag sleeps 200 ms per pixel, exceeding our timeout for
-            # ordinary gestures. Interpolate a bounded path on one connection;
-            # explicit pauses give the app time to process motion while held.
+            # Interpolate a bounded path; pauses give the app time to process
+            # motion while the button is held.
+            pointer = self.pointer(session)
             steps = max(1, min(20, max(abs(to_x - from_x), abs(to_y - from_y))))
-            commands = ["move", str(from_x), str(from_y), "mousedown", "1"]
+            pointer.pointer(from_x, from_y, 0)
+            self.sleep(MOVE_PAUSE)
+            pointer.pointer(from_x, from_y, 1)
             for step in range(1, steps + 1):
-                x = from_x + (to_x - from_x) * step // steps
-                y = from_y + (to_y - from_y) * step // steps
-                commands += ["pause", "0.02", "move", str(x), str(y)]
-            commands += ["pause", "0.02", "mouseup", "1"]
-            self.vnc(session, commands)
+                self.sleep(DRAG_STEP_PAUSE)
+                pointer.pointer(from_x + (to_x - from_x) * step // steps,
+                                from_y + (to_y - from_y) * step // steps, 1)
+            self.sleep(DRAG_STEP_PAUSE)
+            pointer.pointer(to_x, to_y, 0)
 
     def scroll(self, app: str, direction: Direction, pages: int, x: int, y: int,
                element_index: int | None):
@@ -280,9 +344,13 @@ class CageDesktop:
                 raise ValueError("Accessibility element_index is unsupported; use screenshot coordinates.")
             session = self.get(app)
             self.point(session, x, y)
-            button = {"up": 4, "u": 4, "down": 5, "d": 5,
-                      "left": 6, "l": 6, "right": 7, "r": 7}[direction]
-            self.vnc(session, ["move", str(x), str(y)] + ["click", str(button)] * (pages * 8))
+            mask = WHEEL_MASKS[direction]
+            pointer = self.pointer(session)
+            pointer.pointer(x, y, 0)
+            self.sleep(MOVE_PAUSE)
+            for _ in range(pages * 8):
+                pointer.pointer(x, y, mask)
+                pointer.pointer(x, y, 0)
 
     def type_text(self, app: str, text: str):
         with self.lock:

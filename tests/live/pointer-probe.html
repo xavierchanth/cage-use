@@ -1,0 +1,63 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Pointer probe</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+               font: 20px sans-serif; background: #fff; user-select: none; }
+  [data-t] { position: absolute; box-sizing: border-box; width: 200px; height: 80px;
+             display: flex; align-items: center; justify-content: center;
+             border: 2px solid #888; background: #eee; }
+  label[data-t] input { margin-right: 8px; }
+  #status { position: absolute; left: 20px; bottom: 20px; font: 16px monospace; }
+</style>
+</head>
+<body>
+  <!-- Positions are mirrored in pointer_probe.py; keep them in sync. -->
+  <button data-t id="button" style="left:100px; top:100px">Button</button>
+  <a data-t id="link" href="#x" style="left:400px; top:100px">Link</a>
+  <label data-t id="label1" style="left:700px; top:100px"><input type="radio" name="r" id="radio1">Radio one</label>
+  <label data-t id="label2" style="left:1000px; top:100px"><input type="radio" name="r" id="radio2">Radio two</label>
+  <label data-t id="checklabel" style="left:100px; top:300px"><input type="checkbox" id="check">Check</label>
+  <div data-t id="handle" style="left:400px; top:300px; background:#cde">Drag handle</div>
+  <div data-t id="dropzone" style="left:700px; top:300px">Drop zone</div>
+  <div id="status">waiting</div>
+<script>
+const queue = [];
+let count = 0;
+function owner(node) {
+  for (let n = node; n && n.nodeType === 1; n = n.parentElement)
+    if (n.id) return n.id;
+  return null;
+}
+function log(type, e, extra) {
+  queue.push(Object.assign({type, t: performance.now(), id: owner(e && e.target),
+    x: e && e.clientX, y: e && e.clientY, buttons: e && e.buttons,
+    isTrusted: e ? e.isTrusted : true}, extra || {}));
+  document.getElementById('status').textContent = `${++count} ${type} ${owner(e && e.target)}`;
+}
+for (const type of ['pointerover', 'pointerenter', 'pointerleave', 'pointerdown', 'pointerup',
+                    'pointercancel', 'mousedown', 'mouseup', 'click', 'dblclick', 'auxclick',
+                    'input', 'change', 'dragstart', 'contextmenu'])
+  document.addEventListener(type, e => log(type, e), true);
+let lastMove = 0;
+document.addEventListener('pointermove', e => {
+  // Log every move; harness only uses them to see whether motion arrived.
+  log('pointermove', e);
+}, true);
+window.addEventListener('hashchange', () => log('hashchange', null, {hash: location.hash}));
+// Reset the hash so every link click is a real navigation to #x.
+document.getElementById('link').addEventListener('click', () => {
+  setTimeout(() => history.replaceState(null, '', location.pathname), 50);
+});
+setInterval(() => {
+  if (!queue.length) return;
+  const batch = queue.splice(0);
+  fetch('/log', {method: 'POST', body: JSON.stringify(batch)}).catch(() => queue.unshift(...batch));
+}, 30);
+window.addEventListener('load', () => log('ready', null,
+  {w: innerWidth, h: innerHeight, sx: screenX, sy: screenY, dpr: devicePixelRatio}));
+</script>
+</body>
+</html>

@@ -2,11 +2,13 @@
 """Backend contract tests and a real MCP stdio handshake using a fake display."""
 from __future__ import annotations
 
-from io import BytesIO, StringIO
+from io import StringIO
 from contextlib import contextmanager
 import os
 import json
 from pathlib import Path
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -16,15 +18,12 @@ from unittest.mock import Mock, patch
 
 from cage_use.mcp import create_server
 from cage_use.__main__ import main
+from cage_use import session as session_module
+from cage_use.rfb import PointerConnection
 from cage_use.session import CageDesktop, Session
 from cage_use.service import ServiceDesktop, SessionService
-from PIL import Image
 
-
-def png_bytes():
-    output = BytesIO()
-    Image.new("RGB", (800, 600), "white").save(output, "PNG")
-    return output.getvalue()
+from cage_mcp_test_support import FakeDesktop, png_bytes
 
 
 @contextmanager
@@ -50,30 +49,6 @@ while True:
             yield root
 
 
-class FakeDesktop(CageDesktop):
-    def __init__(self):
-        super().__init__()
-        self.calls = []
-
-    def launch(self, executable, args):
-        session = Session("owned", executable, 5905, "wayland-test",
-                          Mock(poll=Mock(return_value=None)), tempfile.TemporaryDirectory())
-        self.sessions[session.id] = session
-        return session.summary()
-
-    def run(self, argv, *, env=None, data=None):
-        self.calls.append((argv, env, data))
-        return png_bytes() if argv[0] == "grim" else b""
-
-    def stop_process(self, app, process):
-        pass
-
-    def close_all(self):
-        super().close_all()
-        if marker := os.environ.get("CAGE_TEST_CLOSED"):
-            Path(marker).write_text("closed")
-
-
 class BackendTests(unittest.TestCase):
     def setUp(self):
         self.desktop = FakeDesktop()
@@ -91,7 +66,7 @@ class BackendTests(unittest.TestCase):
                 self.desktop.click("owned", x, y, "left", 1, None)
         with self.assertRaisesRegex(ValueError, "unsupported"):
             self.desktop.click("owned", 1, 1, "left", 1, 42)
-        self.assertFalse(any(call[0][0] == "vncdo" for call in self.desktop.calls))
+        self.assertFalse(any(call[0][0] == "pointer" for call in self.desktop.calls))
 
     def test_capture_reports_original_pixel_dimensions(self):
         metadata, png = self.desktop.capture("owned")
@@ -101,47 +76,79 @@ class BackendTests(unittest.TestCase):
         self.assertFalse(metadata["capabilities"]["accessibility"])
         self.assertEqual(png, png_bytes())
 
-    def test_move_and_click_share_vnc_connection(self):
+    def input_since(self, mark):
+        """Pointer events and pauses sent after a call-log mark."""
+        return [call[0] for call in self.desktop.calls[mark:] if call[0][0] in {"pointer", "pause"}]
+
+    def test_click_moves_pauses_then_holds_each_press(self):
         self.desktop.capture("owned")
+        mark = len(self.desktop.calls)
         self.desktop.click("owned", 10, 20, "right", 2, None)
-        self.assertEqual(self.desktop.calls[-1][0], ["vncdo", "-s", "127.0.0.1::5905",
-                         "move", "10", "20", "click", "3", "pause", "0.08", "click", "3"])
+        self.assertEqual(self.input_since(mark), [
+            ["pointer", 10, 20, 0], ["pause", session_module.MOVE_PAUSE],
+            ["pointer", 10, 20, 4], ["pause", session_module.CLICK_HOLD], ["pointer", 10, 20, 0],
+            ["pause", session_module.CLICK_INTERVAL],
+            ["pointer", 10, 20, 4], ["pause", session_module.CLICK_HOLD], ["pointer", 10, 20, 0]])
+        self.assertGreater(session_module.MOVE_PAUSE, 0)
+        self.assertGreater(session_module.CLICK_HOLD, 0)
+        for button, mask in [("left", 1), ("middle", 2), ("r", 4)]:
+            mark = len(self.desktop.calls)
+            self.desktop.click("owned", 1, 2, button, 1, None)
+            self.assertIn(["pointer", 1, 2, mask], self.input_since(mark))
+
+    def test_all_pointer_input_reuses_the_launch_connection(self):
+        self.desktop.capture("owned")
+        self.desktop.click("owned", 10, 20, "left", 1, None)
+        self.desktop.drag("owned", 1, 2, 30, 40)
+        self.desktop.scroll("owned", "down", 1, 10, 20, None)
+        self.desktop.click("owned", 11, 21, "left", 1, None)
+        self.assertEqual(len(self.desktop.pointers), 1)
+        self.assertFalse(any(call[0][0] == "vncdo" for call in self.desktop.calls))
+
+    def test_lost_pointer_connection_errors_without_reconnecting(self):
+        self.desktop.capture("owned")
+        self.desktop.pointers[0].closed = True
+        with self.assertRaisesRegex(RuntimeError, "relaunch"):
+            self.desktop.click("owned", 10, 20, "left", 1, None)
+        self.assertEqual(len(self.desktop.pointers), 1)
+        self.desktop.sessions["owned"].pointer = None
+        with self.assertRaisesRegex(RuntimeError, "relaunch"):
+            self.desktop.click("owned", 10, 20, "left", 1, None)
+        self.assertEqual(len(self.desktop.pointers), 1)
+
+    def test_close_closes_the_pointer_connection(self):
+        pointer = self.desktop.pointers[0]
+        self.desktop.close("owned")
+        self.assertTrue(pointer.closed)
 
     def test_drag_path_is_bounded_and_releases_at_exact_destination(self):
         self.desktop.capture("owned")
         for start, end in [((1, 2), (799, 599)), ((799, 599), (1, 2)),
                            ((10, 20), (10, 25)), ((10, 20), (10, 20))]:
             with self.subTest(start=start, end=end):
-                before = len(self.desktop.calls)
+                events = []
+                mark = len(self.desktop.calls)
                 self.desktop.drag("owned", *start, *end)
-                self.assertEqual(len(self.desktop.calls), before + 1)
-                argv = self.desktop.calls[-1][0]
-                self.assertEqual(argv[:3], ["vncdo", "-s", "127.0.0.1::5905"])
-                self.assertNotIn("drag", argv)
-                tokens = iter(argv[3:])
+                events = self.input_since(mark)
                 moves, held, duration = [], False, 0
-                for command in tokens:
-                    if command == "move":
-                        point = (int(next(tokens)), int(next(tokens)))
-                        self.assertEqual(held, bool(moves))
-                        moves.append(point)
-                    elif command == "pause":
-                        duration += float(next(tokens))
-                    elif command == "mousedown":
-                        self.assertEqual(next(tokens), "1")
-                        self.assertFalse(held)
-                        held = True
-                    elif command == "mouseup":
-                        self.assertEqual(next(tokens), "1")
-                        self.assertTrue(held)
-                        self.assertEqual(moves[-1], end)
-                        held = False
-                    else:
-                        self.fail(f"Unexpected drag command: {command}")
+                for event in events:
+                    if event[0] == "pause":
+                        duration += event[1]
+                        continue
+                    _, x, y, mask = event
+                    self.assertIn(mask, (0, 1))
+                    if mask and not held:
+                        self.assertEqual((x, y), start)
+                    if held and not mask:
+                        self.assertEqual((x, y), end)
+                    held = bool(mask)
+                    moves.append((x, y))
                 self.assertFalse(held)
-                self.assertEqual(moves[0], start)
-                self.assertLessEqual(len(moves), 21)
-                self.assertLess(duration, 0.5)
+                self.assertEqual(events[0], ["pointer", *start, 0])
+                self.assertEqual(events[1][0], "pause")
+                self.assertEqual(moves[-1], end)
+                self.assertLessEqual(len(moves), 23)
+                self.assertLess(duration, 0.6)
                 for point in moves:
                     for axis in range(2):
                         self.assertLessEqual(min(start[axis], end[axis]), point[axis])
@@ -154,12 +161,59 @@ class BackendTests(unittest.TestCase):
         for coordinates in [(800, 0, 1, 2), (1, 2, 0, 600), (1, 2, True, 3)]:
             with self.assertRaises(ValueError):
                 self.desktop.drag("owned", *coordinates)
-        self.assertFalse(any(call[0][0] == "vncdo" for call in self.desktop.calls))
+        self.assertFalse(any(call[0][0] == "pointer" for call in self.desktop.calls))
 
     def test_scroll_is_bounded(self):
         self.desktop.capture("owned")
-        self.desktop.scroll("owned", "down", 1, 10, 20, None)
-        self.assertEqual(self.desktop.calls[-1][0].count("click"), 8)
+        for direction, mask in [("down", 16), ("u", 8), ("left", 32), ("right", 64)]:
+            mark = len(self.desktop.calls)
+            self.desktop.scroll("owned", direction, 1, 10, 20, None)
+            events = [event for event in self.input_since(mark) if event[0] == "pointer"]
+            self.assertEqual(events.count(["pointer", 10, 20, mask]), 8)
+            self.assertEqual(events[-1], ["pointer", 10, 20, 0])
+
+    def test_action_screenshot_waits_for_two_matching_captures(self):
+        self.desktop.capture("owned")
+        frames = iter([b"a", b"b", b"b"])
+        captures = []
+        def capture(app):
+            png = next(frames)
+            captures.append(png)
+            return {"app": app}, png
+        with patch.object(self.desktop, "capture", side_effect=capture):
+            metadata, png = self.desktop.interact("click", "owned", 1, 2, "left", 1, None)
+        self.assertEqual(png, b"b")
+        self.assertEqual(captures, [b"a", b"b", b"b"])
+        self.assertTrue(metadata["settle"]["stable"])
+        self.assertIsInstance(metadata["settle"]["waitedMs"], int)
+        pauses = [call[0][1] for call in self.desktop.calls if call[0][0] == "pause"]
+        self.assertEqual(pauses[-3:], [session_module.SETTLE_DELAY,
+                                       session_module.SETTLE_INTERVAL, session_module.SETTLE_INTERVAL])
+
+    def test_action_screenshot_wait_is_bounded_when_display_keeps_changing(self):
+        self.desktop.capture("owned")
+        counter = iter(range(1000))
+        with patch.object(self.desktop, "capture",
+                          side_effect=lambda app: ({"app": app}, str(next(counter)).encode())) as capture:
+            metadata, _ = self.desktop.interact("press_key", "owned", "Tab")
+        self.assertFalse(metadata["settle"]["stable"])
+        self.assertEqual(capture.call_count, session_module.SETTLE_MAX_CAPTURES + 1)
+
+    def test_action_screenshot_wait_respects_timeout(self):
+        self.desktop.capture("owned")
+        clock = iter(range(0, 1000, 1))
+        with patch.object(session_module.time, "monotonic", side_effect=lambda: float(next(clock))), \
+             patch.object(self.desktop, "capture", side_effect=lambda app: ({"app": app}, os.urandom(8))) as capture:
+            metadata, _ = self.desktop.interact("press_key", "owned", "Tab")
+        self.assertFalse(metadata["settle"]["stable"])
+        self.assertEqual(capture.call_count, 1)
+
+    def test_get_app_state_does_not_wait(self):
+        self.desktop.capture("owned")
+        mark = len(self.desktop.calls)
+        metadata, _ = self.desktop.capture("owned")
+        self.assertNotIn("settle", metadata)
+        self.assertEqual([call[0][0] for call in self.desktop.calls[mark:]], ["grim"])
 
     def test_text_is_stdin_not_shell_or_cli_options(self):
         text = '--help $(touch /tmp/never)\nλ'
@@ -204,13 +258,33 @@ class BackendTests(unittest.TestCase):
         with patch.dict(os.environ, {"XDG_RUNTIME_DIR": "/tmp"}), \
              patch("shutil.which", return_value="/bin/test-app"), \
              patch("subprocess.Popen", side_effect=start) as spawn, \
+             patch.object(desktop, "connect_pointer") as connect, \
              patch.object(desktop, "stop_process"):
             result = desktop.launch("test-app", ["a b", "$(touch never)"])
             argv = spawn.call_args.args[0]
             self.assertEqual(argv[-3:], ["/bin/test-app", "a b", "$(touch never)"])
             self.assertEqual(argv[argv.index("--name") + 1], result["id"])
             self.assertEqual(desktop.get(result["id"]).display, "wayland-17")
+            connect.assert_called_once_with(int(argv[argv.index("--port") + 1]))
+            self.assertIs(desktop.get(result["id"]).pointer, connect.return_value)
             desktop.close_all()
+            connect.return_value.close.assert_called_once()
+
+    def test_launch_cleans_up_when_pointer_connection_fails(self):
+        desktop = CageDesktop()
+        process = Mock(poll=Mock(return_value=None))
+        def start(argv, **kwargs):
+            kwargs["stdout"].write(b"Cage display: wayland-17\n")
+            return process
+        with patch.dict(os.environ, {"XDG_RUNTIME_DIR": "/tmp"}), \
+             patch("shutil.which", return_value="/bin/test-app"), \
+             patch("subprocess.Popen", side_effect=start), \
+             patch.object(desktop, "connect_pointer", side_effect=ConnectionRefusedError()), \
+             patch.object(desktop, "stop_process") as stop:
+            with self.assertRaises(ConnectionRefusedError):
+                desktop.launch("test-app", [])
+        stop.assert_called_once()
+        self.assertEqual(desktop.sessions, {})
 
     def test_cli_help_and_unexpected_arguments_do_not_start_server(self):
         self.enterContext(patch.dict(os.environ, {"NO_COLOR": "1"}))
@@ -328,6 +402,91 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(result.isError)
                     self.assertEqual(result.content[1].type, "image")
             self.assertEqual(marker.read_text(), "closed")
+
+
+class RFBTests(unittest.TestCase):
+    """The pointer client against an in-process RFB 3.8 server."""
+
+    def serve(self, security=b"\x01\x01", result=b"\x00\x00\x00\x00", unsolicited=b""):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+        received = bytearray()
+        done = threading.Event()
+
+        def server():
+            try:
+                exchange()
+            except (EOFError, OSError):
+                pass  # the client hung up, as refusal tests expect
+            finally:
+                done.set()
+
+        def exchange():
+            connection, _ = listener.accept()
+            with connection:
+                connection.sendall(b"RFB 003.008\n")
+                received.extend(read_exact(connection, 12))
+                connection.sendall(security)
+                if security[0] == 0:
+                    return
+                received.extend(read_exact(connection, 1))
+                connection.sendall(result)
+                received.extend(read_exact(connection, 1))
+                name = b"cage"
+                connection.sendall(struct.pack(">HH16sI", 1280, 720, bytes(16), len(name)) + name)
+                connection.sendall(unsolicited)
+                while chunk := connection.recv(4096):
+                    received.extend(chunk)
+
+        threading.Thread(target=server, daemon=True).start()
+        return listener.getsockname()[1], received, done
+
+    def test_handshake_and_pointer_event_encoding(self):
+        # Unsolicited ServerCutText must not disturb the client.
+        cut_text = struct.pack(">B3xI", 3, 5) + b"hello"
+        port, received, done = self.serve(unsolicited=cut_text)
+        pointer = PointerConnection.connect(port)
+        pointer.pointer(1279, 719, 1)
+        pointer.pointer(1279, 719, 0)
+        pointer.close()
+        self.assertTrue(done.wait(5))
+        self.assertEqual(bytes(received[:12]), b"RFB 003.008\n")
+        self.assertEqual(received[12], 1)  # security type None
+        self.assertEqual(received[13], 1)  # ClientInit shared
+        self.assertEqual(bytes(received[14:]), struct.pack(">BBHH", 5, 1, 1279, 719)
+                         + struct.pack(">BBHH", 5, 0, 1279, 719))
+
+    def test_refuses_servers_requiring_authentication(self):
+        port, _, _ = self.serve(security=b"\x01\x02")
+        with self.assertRaisesRegex(RuntimeError, "authentication"):
+            PointerConnection.connect(port)
+
+    def test_reports_server_refusal(self):
+        port, _, _ = self.serve(security=b"\x00" + struct.pack(">I", 4) + b"busy")
+        with self.assertRaisesRegex(RuntimeError, "busy"):
+            PointerConnection.connect(port)
+
+    def test_closed_server_raises_instead_of_reconnecting(self):
+        port, _, done = self.serve()
+        pointer = PointerConnection.connect(port)
+        pointer.sock.shutdown(socket.SHUT_WR)  # server sees EOF and closes
+        self.assertTrue(done.wait(5))
+        self.assertTrue(pointer.closed.wait(5))
+        with self.assertRaisesRegex(RuntimeError, "relaunch"):
+            pointer.pointer(1, 2, 0)
+        pointer.close()
+
+
+def read_exact(connection, size):
+    data = b""
+    while len(data) < size:
+        chunk = connection.recv(size - len(data))
+        if not chunk:
+            raise EOFError
+        data += chunk
+    return data
 
 
 class RecordingTests(unittest.TestCase):

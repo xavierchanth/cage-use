@@ -15,8 +15,8 @@ private REPL service.
 | `launch_app(executable, args)` | Create a new task-specific session; return its opaque app ID. |
 | `list_apps()` | List sessions owned by this connection or its connected session service. |
 | `get_app_state(app, disableDiff)` | Return a full PNG image and dimensions; `disableDiff` is accepted without changing behavior. |
-| `click(app, x, y, mouse_button, click_count)` | Move and click within the session using one VNC connection. |
-| `drag(app, from_x, from_y, to_x, to_y)` | Drag with the left mouse button using at most 20 motion steps and 420 ms of explicit pauses. |
+| `click(app, x, y, mouse_button, click_count)` | Move, pause 30 ms, then press and hold each click for 50 ms, on the session's persistent pointer. |
+| `drag(app, from_x, from_y, to_x, to_y)` | Drag with the left mouse button using at most 20 motion steps and about 450 ms of explicit pauses. |
 | `scroll(app, direction, x, y, pages)` | Scroll at the given location; a page approximates eight wheel steps. |
 | `press_key(app, key)` | Send an XKB key or chord such as `Return` or `ctrl+a`. |
 | `type_text(app, text)` | Type UTF-8 text; newline characters can submit forms. |
@@ -34,6 +34,13 @@ structured metadata: app ID, backend, screenshot width/height, original-pixel
 coordinate space, and supported capabilities. Images are not resized. There is
 no host-local `file://` URL for clients to retrieve across SSH. Input tools return
 a fresh screenshot so the client can inspect the result before acting again.
+
+Input tools wait for the display to settle before capturing: 100 ms, then
+captures every 50 ms until two consecutive ones match, for at most 1 s. Their
+metadata adds `settle: {"stable": bool, "waitedMs": int}`. Typical waits are
+about 250 ms. `stable: false` means the display was still changing (an
+animation, a loading page); call `get_app_state` before deciding the action
+failed. `get_app_state` captures immediately.
 
 The macOS accessibility tree, diffs, `element_index`, `set_value`, `select_text`,
 `perform_secondary_action`, and rich `paste` semantics are not implemented.
@@ -137,8 +144,13 @@ Recording uses `wf-recorder` with software H.264 encoding, shared-memory
 capture, and continuous frame capture to support headless software-rendered
 Cage sessions. The Nix package includes the recorder.
 
-WayVNC listens on loopback; screenshots use `grim`, pointer actions use `vncdo`,
-and keyboard actions use `wtype`. Text travels over stdin instead of becoming
+WayVNC listens on loopback; screenshots use `grim`, and keyboard actions use
+`wtype`. Pointer actions use one RFB connection per session, opened at launch and
+held until the app closes (`cage_use.rfb`). WayVNC creates a virtual pointer for
+each VNC client, and a headless Cage seat has no other pointer, so a connection
+per action made the seat add and remove its pointer around every click; apps
+dropped events sent before they rebound it. The connection is never reopened:
+if it breaks, the action fails and the app should be inspected or relaunched. Text travels over stdin instead of becoming
 shell syntax. The server, sessions, and applications run as the user who invokes
 `cage-mcp`. Cage is a display boundary, not an OS sandbox: launching an
 executable grants it that user's filesystem and network access.
@@ -150,7 +162,9 @@ initialize/list/call/disconnect exchange with a fake display. The Nix flake
 exposes it as `checks.SYSTEM.protocol`. `tests/cage-session.py` tests
 the launcher lifecycle. `checks.SYSTEM.packaging` verifies that the complete
 derivation contains all three executables and installed resources. These tests
-do not replace a live Wayland smoke test.
+do not replace a live Wayland smoke test: `tests/live/pointer_probe.py` launches
+Firefox on a DOM event-logging page and reports pointer drop rates per input path
+from the page's events and Firefox's Wayland trace.
 
 Interface reference: installed OpenAI `computer-use` plugin version
 `1.0.1000926`, `skills/computer-use/SKILL.md` (`Sky` API), and unified plugin
@@ -159,6 +173,6 @@ implementation is copied or required.
 
 - [MCP Python SDK v1](https://py.sdk.modelcontextprotocol.io/v1/) — the pinned Nixpkgs provides SDK 1.29.0.
 - [WayVNC](https://github.com/any1/wayvnc) — headless Wayland capture and input.
-- [VNCDoTool commands](https://vncdotool.readthedocs.io/en/latest/usage.html) — pointer operations.
+- [RFB protocol](https://github.com/rfbproto/rfbproto/blob/master/rfbproto.rst) — the PointerEvent message used for pointer input.
 - [wtype](https://github.com/atx/wtype) — Wayland keyboard input.
 - [wf-recorder](https://github.com/ammen99/wf-recorder) — Wayland screen recording.

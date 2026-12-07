@@ -30,9 +30,12 @@ height, with a top-left origin; map any resized preview back to those pixels.
 ## Interact and verify
 
 Choose a small action from the latest screenshot, then inspect the action's
-returned screenshot before continuing. Fetch `get_app_state` again if the
-app is still rendering or the target is unclear. Keep observations and
-actions on the same app ID.
+returned screenshot before continuing. Actions wait for the display to settle
+before capturing. If the metadata's `settle.stable` is false, or the expected
+change is not visible yet, fetch `get_app_state` before acting again: do not
+repeat a click just because the screenshot looks unchanged, since a repeated
+click can apply an action twice. Keep observations and actions on the same app
+ID.
 
 - `click`: use `x` and `y`; `mouse_button` and `click_count` support alternate
   buttons and repeated clicks.

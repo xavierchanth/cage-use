@@ -38,7 +38,7 @@ pkgs.python3Packages.buildPythonApplication {
       --set CAGE_WEB_ROOT ${web}
     wrapProgram "$out/bin/cage-mcp" \
       --prefix PATH : ${pkgs.lib.makeBinPath [
-        pkgs.grim pkgs.wtype pkgs.python3Packages.vncdotool pkgs.systemd
+        pkgs.grim pkgs.wtype pkgs.systemd
         pkgs.coreutils pkgs.dbus pkgs.cage pkgs.wayvnc pkgs.wf-recorder
       ]} \
       --prefix PATH : "$out/bin"

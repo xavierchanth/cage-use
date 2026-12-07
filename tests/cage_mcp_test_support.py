@@ -16,14 +16,43 @@ def png_bytes():
     return output.getvalue()
 
 
+class FakePointer:
+    """Records RFB pointer events into the desktop's shared call log."""
+
+    def __init__(self, calls):
+        self.calls = calls
+        self.closed = False
+
+    def pointer(self, x, y, mask):
+        if self.closed:
+            raise RuntimeError("The session's pointer connection closed; inspect state or relaunch the app.")
+        self.calls.append((["pointer", x, y, mask], None, None))
+
+    def close(self):
+        self.closed = True
+
+
 class FakeDesktop(CageDesktop):
+    """Fake runtime: commands and pointer events land in self.calls, pauses
+    are recorded as ["pause", seconds] instead of sleeping."""
+
     def __init__(self):
         super().__init__()
         self.calls = []
+        self.pointers = []
+
+    def connect_pointer(self, port):
+        pointer = FakePointer(self.calls)
+        self.pointers.append(pointer)
+        return pointer
+
+    def sleep(self, seconds):
+        self.calls.append((["pause", seconds], None, None))
 
     def launch(self, executable, args):
         session = Session("owned", executable, 5905, "wayland-test",
-                          Mock(poll=Mock(return_value=None)), tempfile.TemporaryDirectory())
+                          Mock(poll=Mock(return_value=None)), tempfile.TemporaryDirectory(),
+                          pointer=self.connect_pointer(5905))
         self.sessions[session.id] = session
         return session.summary()
 
